@@ -70,6 +70,7 @@ LOCAL_RARE_MODEL="Qwen3.8-27B-Q4_K_M"
 HARDEN_HOME="true"
 ASSUME_YES="false"
 STATE_CHECK_ONLY=0
+REPAIR_MODEL_ACCESS_ONLY=0
 INITIAL_MODELS=()
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -110,6 +111,7 @@ Overrides:
   --web-search auto|exa|duckduckgo
   -y, --yes
   --state-check                  read-only existing OMP state check; do not install
+  --repair-model-access          repair only model-store ACLs; no reinstall
   -h, --help
 TXT
 }
@@ -228,6 +230,7 @@ while (($#)); do
     --web-search) WEB_SEARCH_PRIMARY="${2:?}"; shift 2;;
     -y|--yes) ASSUME_YES=true; shift;;
     --state-check) STATE_CHECK_ONLY=1; shift;;
+    --repair-model-access) REPAIR_MODEL_ACCESS_ONLY=1; shift;;
     -h|--help) usage; exit 0;;
     *) die "Unknown option: $1";;
   esac
@@ -238,6 +241,10 @@ HARDEN_HOME="$(bool01 "$HARDEN_HOME")"; ASSUME_YES="$(bool01 "$ASSUME_YES")"
 # Compute this only after omp-ai.conf/CLI overrides have finalized AI_HOME.
 RUNTIME_CONFIG="$AI_HOME/config/runtime.conf"
 [[ -n "$DRAFT_STORE" ]] || DRAFT_STORE="$AI_HOME/drafts"
+# Normalize trailing separators to make ancestor checks and Podman bind sources
+# unambiguous, including when MODEL_STORE is configured as /path/dir/.
+MODEL_STORE="${MODEL_STORE%/}"
+DRAFT_STORE="${DRAFT_STORE%/}"
 source /etc/os-release
 [[ "${ID:-}" == arch ]] || die "This installer targets Arch Linux."
 [[ "$MODEL_STORE" = /* && "$MODEL_STORE" != / ]] || die "MODEL_STORE must be an absolute non-root path"
@@ -282,6 +289,94 @@ case "${WEB_SEARCH_FALLBACK,,}" in ""|none|off) WEB_SEARCH_FALLBACK="";; exa|duc
 # permissions, runtime.conf generation, or any other host modifications.
 # An existing populated state without config.yml/config.yaml is RECOVERY,
 # not a first install.  Never silently seed a new role/config on top of it.
+# Repair only the exact directories needed to reach model files, and direct
+# GGUF files (plus immediate GGUF bundles). Never change ACLs on /, and never
+# recurse into user-owned caches such as MODEL_STORE/.cache/huggingface.
+# This same function is installed as a locked-down root helper. It runs before
+# each managed OMP session, so NTFS remounts cannot silently break discovery.
+model_as_ai(){
+  root runuser -u "$AI_USER" -- /bin/sh -c 'cd / && exec "$@"' sh "$@"
+}
+model_acl_fail(){
+  printf '[omp-ai] MODEL ACCESS ERROR: %s\n' "$*" >&2
+  return 1
+}
+ensure_model_access(){
+  local store parent item child seen idx
+  local -a ancestors=()
+  id "$AI_USER" >/dev/null 2>&1 || model_acl_fail "Missing account: $AI_USER" || return 1
+  model_as_ai test -x / || { model_acl_fail 'ompai cannot traverse /. Refusing to modify root ACL (NVIDIA CDI would break).'; return 1; }
+  for store in "$MODEL_STORE" "$DRAFT_STORE"; do
+    if ! root test -d "$store"; then
+      model_acl_fail "Store missing or not a directory: $store"; return 1
+    fi
+    # Work from / down toward the store. Repairing a deep directory before
+    # its parent is searchable produces a false negative on `test -x`.
+    # --x grants traversal only. NEVER change ACL on / (NVIDIA CDI needs it).
+    ancestors=()
+    parent="$(dirname -- "$store")"
+    while [[ "$parent" != / ]]; do
+      ancestors+=("$parent")
+      parent="$(dirname -- "$parent")"
+    done
+    for (( idx=${#ancestors[@]}-1; idx>=0; idx-- )); do
+      parent="${ancestors[idx]}"
+      if ! model_as_ai test -x "$parent"; then
+        if root test -L "$parent"; then
+          model_acl_fail "Cannot safely repair symlinked ancestor: $parent"; return 1
+        fi
+        root setfacl -m "u:$AI_USER:--x" -- "$parent" || return 1
+        model_as_ai test -x "$parent" || { model_acl_fail "Cannot traverse after ACL repair: $parent"; return 1; }
+      fi
+    done
+    if ! model_as_ai test -r "$store" || ! model_as_ai test -x "$store"; then
+      if root test -L "$store"; then
+        model_acl_fail "Cannot safely repair symlinked model store: $store"; return 1
+      fi
+      root setfacl -m "u:$AI_USER:r-x" -- "$store" || return 1
+    fi
+    if ! model_as_ai test -r "$store" || ! model_as_ai test -x "$store"; then
+      model_acl_fail "Cannot list $store after ACL repair. Check findmnt -T and getfacl."; return 1
+    fi
+    # Default ACL protects future downloads. Do not touch defaults of parents.
+    if ! root getfacl -cp -- "$store" | grep -Eq "^default:user:$AI_USER:r-x($|[[:space:]])"; then
+      root setfacl -m "d:u:$AI_USER:r-x" -- "$store" || return 1
+    fi
+    # Include only immediate GGUF children: do not descend into .cache.
+    while IFS= read -r -d '' item; do
+      if ! model_as_ai test -r "$item"; then
+        root setfacl -m "u:$AI_USER:r--" -- "$item" || return 1
+      fi
+      if ! model_as_ai head -c 4 -- "$item" >/dev/null 2>&1; then
+        model_acl_fail "Cannot open GGUF as $AI_USER: $item"; return 1
+      fi
+    done < <(root find "$store" -mindepth 1 -maxdepth 1 -type f -iname '*.gguf' -print0)
+    # GGUF bundles may contain shards/mmproj side by side in a normal (non-dot)
+    # directory. Only open those directories that contain direct GGUF entries.
+    while IFS= read -r -d '' child; do
+      seen="$(root find "$child" -mindepth 1 -maxdepth 1 -type f -iname '*.gguf' -print -quit)"
+      [[ -n "$seen" ]] || continue
+      if ! model_as_ai test -r "$child" || ! model_as_ai test -x "$child"; then
+        root setfacl -m "u:$AI_USER:r-x" -- "$child" || return 1
+      fi
+      while IFS= read -r -d '' item; do
+        if ! model_as_ai test -r "$item"; then
+          root setfacl -m "u:$AI_USER:r--" -- "$item" || return 1
+        fi
+        if ! model_as_ai head -c 4 -- "$item" >/dev/null 2>&1; then
+          model_acl_fail "Cannot open bundle GGUF as $AI_USER: $item"; return 1
+        fi
+      done < <(root find "$child" -mindepth 1 -maxdepth 1 -type f -iname '*.gguf' -print0)
+    done < <(root find "$store" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0)
+    # POSIX test -r is insufficient: real directory enumeration is the exact
+    # operation formerly failing with `find: MODEL_STORE: Permission denied`.
+    if ! model_as_ai find "$store" -mindepth 1 -maxdepth 1 -type f -iname '*.gguf' -print -quit >/dev/null; then
+      model_acl_fail "find is still denied as $AI_USER on $store"; return 1
+    fi
+  done
+  return 0
+}
+
 preflight_persistent_state() {
   local state="$AI_HOME/state" agent="$AI_HOME/state/.omp/agent"
   local native="$agent/config.yml" compat="$agent/config.yaml"
@@ -313,6 +408,12 @@ preflight_persistent_state() {
 preflight_persistent_state
 if (( STATE_CHECK_ONLY )); then
   ok "Read-only OMP state preflight PASSED; no installation or configuration writes."
+  exit 0
+fi
+if (( REPAIR_MODEL_ACCESS_ONLY )); then
+  # Only ACL repairs; no pacman, container rebuild, OMP settings, or state writes.
+  ensure_model_access || die "Model access recovery failed; no OMP state changed."
+  ok "Model directory enumeration and GGUF access verified as $AI_USER."
   exit 0
 fi
 
@@ -516,28 +617,16 @@ root chmod 0640 "$RUNTIME_CONFIG"
 # In particular .cache/huggingface belongs to the desktop user and must remain private.
 root install -d -o root -g "$AI_GID" -m 0750 "$AI_HOME/secrets"
 for store in "$MODEL_STORE" "$DRAFT_STORE"; do
-  if [[ ! -d "$store" ]]; then
+  if ! root test -d "$store"; then
+    root_exists "$store" && die "Store exists but is not a directory: $store"
     root install -d -o root -g "$AI_GID" -m 0750 "$store"
   fi
-  # Grant permissions only if missing. Unmodified reruns leave existing ACLs as-is.
-  if ! as_ai test -r "$store" || ! as_ai test -x "$store"; then
-    root setfacl -m "u:$AI_USER:r-x" "$store"
-  fi
+  # Main desktop user retains direct management access only where necessary.
   if ! as_main test -w "$store" || ! as_main test -x "$store"; then
-    root setfacl -m "u:$MAIN_USER:rwx" "$store"
+    root setfacl -m "u:$MAIN_USER:rwx" -- "$store"
   fi
-  # New direct GGUF files inherit ompai read access. No recursive cache access.
-  # setfacl's update to this default entry is idempotent.
-  if ! root getfacl -cp "$store" | grep -Eq "^default:user:$AI_USER:r-x$"; then
-    root setfacl -m "d:u:$AI_USER:r-x" "$store"
-  fi
-  while IFS= read -r -d '' model_path; do
-    if ! as_ai test -r "$model_path"; then
-      root setfacl -m "u:$AI_USER:r--" "$model_path"
-      as_ai test -r "$model_path" || die "ompai cannot read GGUF after narrow ACL: $model_path"
-    fi
-  done < <(root find "$store" -mindepth 1 -maxdepth 1 -type f -iname '*.gguf' -print0)
 done
+ensure_model_access || die "Model-store ACL repair failed; not proceeding with setup."
 SECRET_ENV="$AI_HOME/secrets/omp.env"
 if [[ -n "$EXA_API_KEY" ]]; then tmp="$(mktemp)"; printf 'EXA_API_KEY=%s\n' "$EXA_API_KEY" >"$tmp"; root install -o root -g "$AI_GID" -m 0640 "$tmp" "$SECRET_ENV"; rm -f "$tmp"; else log "Keeping existing secret environment unchanged (empty EXA_API_KEY)."; fi
 
@@ -1268,6 +1357,7 @@ root "$SHARE_HELPER" prepare
 
 # ----- shared llama router + persistent OMP workbench helper -----
 INNER="/usr/local/libexec/omp-ai-inner"
+MODEL_ACCESS_HELPER="/usr/local/libexec/omp-ai-model-access"
 # Atomic + content-idempotent launcher installation: reruns do not truncate an
 # executable that may be in use by live sessions, or rewrite unchanged bytes.
 INNER_TMP="$(root mktemp /usr/local/libexec/.omp-ai-inner.XXXXXXXX)"
@@ -1795,7 +1885,7 @@ PUBLIC_TMP="$(root mktemp /usr/local/bin/.omp-ai.XXXXXXXX)"
 root tee "$PUBLIC_TMP" >/dev/null <<EOT
 #!/usr/bin/env bash
 set -Eeuo pipefail
-INNER="$INNER"; SHARE_HELPER="$SHARE_HELPER"; UPDATE_HELPER="$OMP_UPDATE_HELPER"; WORKSPACE="$WORKSPACE"; AI_USER="$AI_USER"; RUNTIME_CONFIG="$RUNTIME_CONFIG"
+INNER="$INNER"; SHARE_HELPER="$SHARE_HELPER"; MODEL_ACCESS_HELPER="$MODEL_ACCESS_HELPER"; UPDATE_HELPER="$OMP_UPDATE_HELPER"; WORKSPACE="$WORKSPACE"; AI_USER="$AI_USER"; RUNTIME_CONFIG="$RUNTIME_CONFIG"
 # Always honor a real OMP subcommand before a homonymous host-wrapper command.
 # For host operations, use explicit host-* names to avoid future collisions.
 # Native OMP always owns its registered commands and all of its flags.
@@ -1929,6 +2019,13 @@ fi
 # Managed launches preserve native OMP options and payload unchanged, except
 # adding --profile local when absent or resolving --profile legacy-archived.
 # -c/-r and all other OMP flags still pass through.
+# ACLs on ntfs3-backed model files can change across mounts/downloads.
+# Check actual find() and GGUF opens as ompai before the inner launcher starts.
+# Root helper has fixed store paths; never touches / or user-owned .cache.
+if ! sudo -n "\$MODEL_ACCESS_HELPER" ensure; then
+  echo '[omp-ai] ERROR: model-store permissions are broken. Run: bash setup-omp-ai.sh --repair-model-access' >&2
+  exit 4
+fi
 set -- "\${forward_args[@]}"
 sudo -n "\$SHARE_HELPER" prepare >/dev/null
 pwd_real="\$(realpath -m "\$PWD")"; rel=""; case "\$pwd_real" in "\$WORKSPACE") rel="";; "\$WORKSPACE"/*) rel="\${pwd_real#"\$WORKSPACE/"}";; esac
@@ -1982,10 +2079,32 @@ for src in "\$@"; do src="\$(realpath -e "\$src")"; base="\$(basename "\$src")";
 EOT
 root chmod 0755 /usr/local/bin/ai-give
 
+# ----- minimal model access repair helper -----
+# Run by root at each managed launch. Its paths come from the trusted
+# installer config; argv is restricted to "ensure" and has no path inputs.
+MODEL_ACCESS_TMP="$(root mktemp /usr/local/libexec/.omp-ai-model-access.XXXXXXXX)"
+{
+  printf '#!/usr/bin/env bash\nset -Eeuo pipefail\n'
+  printf 'AI_USER=%q\nMODEL_STORE=%q\nDRAFT_STORE=%q\n' "$AI_USER" "$MODEL_STORE" "$DRAFT_STORE"
+  printf 'root(){ "$@"; }\n'
+  declare -f model_as_ai model_acl_fail ensure_model_access
+  printf '\n[[ "${1:-}" == ensure && "$#" == 1 ]] || { echo "Usage: omp-ai-model-access ensure" >&2; exit 2; }\n'
+  printf 'ensure_model_access\n'
+} | root tee "$MODEL_ACCESS_TMP" >/dev/null
+root chmod 0755 "$MODEL_ACCESS_TMP"
+root chown root:root "$MODEL_ACCESS_TMP"
+root bash -n "$MODEL_ACCESS_TMP"
+if root cmp -s -- "$MODEL_ACCESS_TMP" "$MODEL_ACCESS_HELPER"; then
+  root rm -f -- "$MODEL_ACCESS_TMP"
+else
+  root mv -f -- "$MODEL_ACCESS_TMP" "$MODEL_ACCESS_HELPER"
+fi
+
 root tee /etc/sudoers.d/omp-ai >/dev/null <<EOT
 $MAIN_USER ALL=($AI_USER) NOPASSWD: $INNER *
 $MAIN_USER ALL=($AI_USER) NOPASSWD: $OMP_UPDATE_HELPER
 $MAIN_USER ALL=(root) NOPASSWD: $MODEL_HELPER *
+$MAIN_USER ALL=(root) NOPASSWD: $MODEL_ACCESS_HELPER ensure
 $MAIN_USER ALL=(root) NOPASSWD: $SHARE_HELPER *
 EOT
 root chmod 0440 /etc/sudoers.d/omp-ai; root visudo -cf /etc/sudoers.d/omp-ai >/dev/null
