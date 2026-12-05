@@ -2034,7 +2034,10 @@ if (( \${#paths[@]} == 0 )); then exec sudo -n -u "\$AI_USER" "\$INNER" --workdi
 sid="\$(sudo -n "\$SHARE_HELPER" begin)"; child=""; share_hb=""
 cleanup(){ rc=\$?; trap - EXIT INT TERM HUP; [[ -n "\$share_hb" ]] && kill "\$share_hb" >/dev/null 2>&1 || true; [[ -n "\$child" ]] && kill -0 "\$child" 2>/dev/null && kill -TERM "\$child" 2>/dev/null || true; [[ -n "\$child" ]] && wait "\$child" 2>/dev/null || true; sudo -n "\$SHARE_HELPER" cleanup "\$sid" >/dev/null 2>&1 || true; exit "\$rc"; }; trap cleanup EXIT INT TERM HUP
 inner_shares=(); for i in "\${!paths[@]}"; do staged="\$(sudo -n "\$SHARE_HELPER" grant "\$sid" "\${modes[\$i]}" "\${paths[\$i]}")"; [[ "\${modes[\$i]}" == ro ]] && inner_shares+=(--share-ro "\$staged") || inner_shares+=(--share "\$staged"); done
-set +e; sudo -n -u "\$AI_USER" "\$INNER" --workdir "\$rel" "\${inner_shares[@]}" -- "\${omp_args[@]}" & child=\$!; child_start="\$(awk '{print \$22}' "/proc/\$child/stat" 2>/dev/null || true)"; sudo -n "\$SHARE_HELPER" attach "\$sid" "\$child" "\$child_start" >/dev/null
+# Bash otherwise gives the background launcher /dev/null instead of stdin.
+set +e
+sudo -n -u "\$AI_USER" "\$INNER" --workdir "\$rel" "\${inner_shares[@]}" -- "\${omp_args[@]}" <&0 &
+child=\$!; child_start="\$(awk '{print \$22}' "/proc/\$child/stat" 2>/dev/null || true)"; sudo -n "\$SHARE_HELPER" attach "\$sid" "\$child" "\$child_start" >/dev/null
 ( while kill -0 "\$child" 2>/dev/null; do sudo -n "\$SHARE_HELPER" heartbeat "\$sid" >/dev/null 2>&1 || exit 0; sleep 20; done ) & share_hb=\$!
 wait "\$child"; rc=\$?; child=""; set -e; exit "\$rc"
 EOT

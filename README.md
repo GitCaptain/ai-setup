@@ -420,6 +420,15 @@ Read-only direct access:
 omp-ai --share-ro ~/Documents/reference
 ```
 
+Both commands start OMP immediately. By default, OMP opens in the first
+shared directory. If you launch from a subdirectory of the persistent
+workspace, OMP keeps that working directory and puts the shares under
+`/shares/<session-id>/`. Sharing only files does not change the working
+directory.
+
+Direct shares are not copies: edits in a read/write share affect the
+original host files.
+
 The share helper stages explicit bind mounts under:
 
 ```text
