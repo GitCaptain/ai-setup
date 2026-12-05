@@ -71,6 +71,7 @@ HARDEN_HOME="true"
 ASSUME_YES="false"
 STATE_CHECK_ONLY=0
 REPAIR_MODEL_ACCESS_ONLY=0
+SYNC_PROFILE_INSTRUCTIONS_ONLY=0
 INITIAL_MODELS=()
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -112,6 +113,7 @@ Overrides:
   -y, --yes
   --state-check                  read-only existing OMP state check; do not install
   --repair-model-access          repair only model-store ACLs; no reinstall
+  --sync-profile-instructions    sync AGENTS.<profile>.md / RULES.<profile>.md for any existing OMP profile
   -h, --help
 TXT
 }
@@ -231,6 +233,7 @@ while (($#)); do
     -y|--yes) ASSUME_YES=true; shift;;
     --state-check) STATE_CHECK_ONLY=1; shift;;
     --repair-model-access) REPAIR_MODEL_ACCESS_ONLY=1; shift;;
+    --sync-profile-instructions) SYNC_PROFILE_INSTRUCTIONS_ONLY=1; shift;;
     -h|--help) usage; exit 0;;
     *) die "Unknown option: $1";;
   esac
@@ -405,6 +408,146 @@ preflight_persistent_state() {
   fi
   log 'Existing OMP user config and runtime config found; preserving both.'
 }
+# Optional per-profile instructions, supplied next to this setup script.
+# AGENTS.<profile>.md is the canonical spelling; accept AGETNS.<profile>.md
+# for backwards compatibility with the spelling in the initial request.
+# Discover profile names from filenames, not a hardcoded profile list.
+# legacy-archived is the wrapper alias for the original, unnamed ~/.omp/agent
+# profile (never move or duplicate its state). An ordinary named profile must
+# exist before syncing its instructions; this routine does not create profiles.
+# Only explicit source files are synchronized. Unspecified targets are preserved.
+sync_profile_instructions() {
+  local uid gid
+  uid="$(id -u "$AI_USER")" || die "Missing AI account $AI_USER"
+  gid="$(id -g "$AI_USER")" || die "Missing AI group for $AI_USER"
+  root python3 - "$SCRIPT_DIR" "$AI_HOME/state/.omp" "$AI_HOME/backup" "$uid" "$gid" <<'PY_INSTRUCTIONS'
+import os
+import pathlib
+import stat
+import sys
+import tempfile
+import time
+
+src_dir, omp_dir, backup_base = (pathlib.Path(x) for x in sys.argv[1:4])
+uid, gid = (int(x) for x in sys.argv[4:6])
+
+
+def ensure_dir(path: pathlib.Path, create=False):
+    if path.is_symlink():
+        raise SystemExit(f'[omp-ai] Refusing symlinked instruction directory: {path}')
+    if not path.exists():
+        if not create:
+            raise SystemExit(f'[omp-ai] Missing OMP profile directory: {path}; run normal setup first')
+        ensure_dir(path.parent, create=True)
+        path.mkdir(mode=0o700)
+        os.chown(path, uid, gid)
+    if not path.is_dir():
+        raise SystemExit(f'[omp-ai] Expected directory: {path}')
+
+
+def read_regular(path: pathlib.Path):
+    if path.is_symlink():
+        raise SystemExit(f'[omp-ai] Refusing symlinked instruction file: {path}')
+    if not path.is_file():
+        raise SystemExit(f'[omp-ai] Expected regular instruction file: {path}')
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SystemExit(f'[omp-ai] Expected regular file: {path}')
+        with os.fdopen(fd, 'rb', closefd=False) as inp:
+            return inp.read()
+    finally:
+        os.close(fd)
+
+
+def atomic_install(path: pathlib.Path, data: bytes):
+    fd, tmp = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        os.fchown(fd, uid, gid)
+        with os.fdopen(fd, 'wb') as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def archive_existing(path: pathlib.Path, profile: str, data: bytes):
+    directory = backup_base / 'profile-instructions' / profile
+    ensure_dir(directory, create=True)
+    # Exclusive creation: never overwrite a previous backup, even in one second.
+    name = f'{path.name}.{time.strftime("%Y%m%d-%H%M%S")}-{time.time_ns()}.bak'
+    backup = directory / name
+    fd = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.fchown(fd, uid, gid)
+        with os.fdopen(fd, 'wb') as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+    except BaseException:
+        backup.unlink(missing_ok=True)
+        raise
+    print(f'[omp-ai] Backed up existing {path} -> {backup}')
+
+
+# Discover instructions for *any* existing named profile. Avoid auto-creating
+# half-configured OMP profiles: the installer seeds local/cloud separately, and
+# additional profiles may be created by OMP or the user.
+#
+# Reject ambiguous AGETNS/AGENTS sources and malformed names before any writes.
+import re
+sources = {}
+for source in src_dir.iterdir():
+    filename = source.name
+    match = re.fullmatch(r'(AGENTS|AGETNS|RULES)\.(.+)\.md', filename)
+    if not match:
+        continue
+    spelling, profile = match.groups()
+    # A single filename component with no slash or special path traversal.
+    # Dots are permitted for names such as team.v2, but leading dots aren't.
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', profile):
+        raise SystemExit(f'[omp-ai] Invalid profile name in {filename}: {profile!r}')
+    doc_name = 'AGENTS' if spelling == 'AGETNS' else spelling
+    key = (profile, doc_name)
+    if key in sources:
+        raise SystemExit(f'[omp-ai] Ambiguous instruction sources: {sources[key]} and {source}. Keep one.')
+    sources[key] = source
+
+# Preflight all supplied sources and destinations before touching any target.
+work = []
+for (profile, doc_name), source in sorted(sources.items()):
+    target_dir = (omp_dir / 'agent' if profile == 'legacy-archived'
+                  else omp_dir / 'profiles' / profile / 'agent')
+    ensure_dir(omp_dir)
+    if profile == 'legacy-archived':
+        ensure_dir(target_dir)
+    else:
+        ensure_dir(omp_dir / 'profiles')
+        ensure_dir(omp_dir / 'profiles' / profile)
+        ensure_dir(target_dir)
+    data = read_regular(source)
+    target = target_dir / f'{doc_name}.md'
+    existing = None
+    if target.exists() or target.is_symlink():
+        existing = read_regular(target)
+    work.append((profile, source, data, target, existing))
+
+for profile, source, data, target, existing in work:
+    if existing == data:
+        print(f'[omp-ai] Unchanged: {target}')
+        continue
+    if existing is not None:
+        archive_existing(target, profile, existing)
+    atomic_install(target, data)
+    print(f'[omp-ai] Installed {source.name} -> {target}')
+PY_INSTRUCTIONS
+}
+
 preflight_persistent_state
 if (( STATE_CHECK_ONLY )); then
   ok "Read-only OMP state preflight PASSED; no installation or configuration writes."
@@ -414,6 +557,13 @@ if (( REPAIR_MODEL_ACCESS_ONLY )); then
   # Only ACL repairs; no pacman, container rebuild, OMP settings, or state writes.
   ensure_model_access || die "Model access recovery failed; no OMP state changed."
   ok "Model directory enumeration and GGUF access verified as $AI_USER."
+  exit 0
+fi
+if (( SYNC_PROFILE_INSTRUCTIONS_ONLY )); then
+  # No package installation, Podman/container operations, ACL repairs, or
+  # OMP config/model/role changes. Only explicitly supplied instructions.
+  sync_profile_instructions
+  ok "Profile instructions synchronized; all other OMP state preserved."
   exit 0
 fi
 
@@ -1065,6 +1215,10 @@ statusLine:
         newfile(root/'APPEND_SYSTEM.md',rare_policy)
 print('[omp-ai] Profiles initialized/preserved: local, cloud; original unnamed profile untouched (wrapper alias: legacy-archived).')
 PYPROFILES
+
+# Sync user-provided profile instructions after seeding profile directories.
+# Re-running setup is idempotent for identical AGENTS/RULES sources.
+sync_profile_instructions
 
 # ----- OMP updater -----
 # The runtime uses a persistent writable workbench container.  If the
